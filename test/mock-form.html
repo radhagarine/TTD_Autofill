@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>TTD Mock Booking Form (test fixture)</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 760px; margin: 24px auto; color: #1f2937; }
+      h2 { margin-top: 28px; }
+      .block { border: 1px solid #e5e7eb; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+      .grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+      label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+      input, select { width: 100%; padding: 7px 9px; border: 1px solid #d1d5db; border-radius: 6px; box-sizing: border-box; }
+      .table_tr { display: grid; grid-template-columns: 1.6fr 0.6fr 1fr 1.2fr 1.4fr; gap: 10px; padding: 12px; border-bottom: 1px solid #f3f4f6; }
+      .dd { position: relative; }
+      .dropdown_scroll { position: absolute; z-index: 10; left: 0; right: 0; top: 100%; margin: 2px 0 0; padding: 0; list-style: none; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; display: none; }
+      .dropdown_scroll.open { display: block; }
+      .dropdown_scroll li { padding: 7px 9px; cursor: pointer; }
+      .dropdown_scroll li:hover { background: #f5f3ff; }
+      .note { font-size: 13px; color: #6b7280; }
+    </style>
+  </head>
+  <body>
+    <h1>TTD Mock Booking Form</h1>
+    <p class="note">
+      Offline fixture replicating the field <code>name</code> attributes the autofill engine targets.
+      Exercises native <code>&lt;select&gt;</code> (gender) and a custom <code>.dropdown_scroll</code> widget (ID proof).
+    </p>
+
+    <h2>General Details</h2>
+    <div class="block">
+      <div class="grid">
+        <div><label>Email</label><input name="email" /></div>
+        <div><label>City</label><input name="city" /></div>
+        <div><label>State</label><input name="state" /></div>
+        <div><label>Country</label><input name="country" /></div>
+        <div><label>Pincode</label><input name="pincode" /></div>
+        <div><label>Gothram</label><input name="gothram" /></div>
+      </div>
+    </div>
+
+    <h2>Pilgrim Details</h2>
+    <div class="block" id="pilgrim-table"></div>
+
+    <template id="pilgrim-row">
+      <div class="table_tr">
+        <div><label>Name</label><input name="fname" /></div>
+        <div><label>Age</label><input name="age" /></div>
+        <div>
+          <label>Gender</label>
+          <select name="gender">
+            <option value="">Select</option>
+            <option value="Male">Male</option>
+            <option value="Female">Female</option>
+          </select>
+        </div>
+        <div class="dd">
+          <label>ID Proof</label>
+          <input name="photoIdType" readonly placeholder="Select" />
+          <ul class="dropdown_scroll">
+            <li>Aadhaar Card</li>
+            <li>Passport</li>
+          </ul>
+        </div>
+        <div><label>ID Number</label><input name="idProofNumber" /></div>
+      </div>
+    </template>
+
+    <script>
+      // Render N pilgrim rows (change ?rows=N in the URL; default 3).
+      const rows = Number(new URLSearchParams(location.search).get("rows")) || 3;
+      const table = document.getElementById("pilgrim-table");
+      const tpl = document.getElementById("pilgrim-row");
+      for (let i = 0; i < rows; i++) table.appendChild(tpl.content.cloneNode(true));
+
+      // Minimal custom-dropdown behavior so the engine's click→li→click path is observable.
+      document.addEventListener("click", (e) => {
+        const input = e.target.closest('input[name="photoIdType"]');
+        if (input) {
+          const dd = input.parentElement.querySelector(".dropdown_scroll");
+          document.querySelectorAll(".dropdown_scroll.open").forEach((d) => d !== dd && d.classList.remove("open"));
+          dd.classList.toggle("open");
+          return;
+        }
+        const li = e.target.closest(".dropdown_scroll li");
+        if (li) {
+          const wrap = li.closest(".dd");
+          wrap.querySelector('input[name="photoIdType"]').value = li.textContent.trim();
+          wrap.querySelector(".dropdown_scroll").classList.remove("open");
+        }
+      });
+    </script>
+  </body>
+</html>

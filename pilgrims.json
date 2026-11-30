@@ -1,0 +1,7 @@
+{
+  "pilgrims": [
+    { "name": "FULL NAME 1", "age": "40", "gender": "Male",   "idProofType": "Aadhaar Card", "idNumber": "123412341234" },
+    { "name": "FULL NAME 2", "age": "38", "gender": "Female", "idProofType": "Aadhaar Card", "idNumber": "123412341234" }
+  ],
+  "general": { "email": "", "city": "", "state": "", "country": "India", "pincode": "", "gothram": "" }
+}
