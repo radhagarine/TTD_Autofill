@@ -282,6 +282,7 @@ async function fillSinglePilgrim(pilgrim) {
 async function fillAll({ general, pilgrims }) {
   detectFormType();
   const generalResults = fillGeneralDetails(general);
+  try { if (window.__ttdSmartGeneral) { const g = await window.__ttdSmartGeneral(general); if (g) generalResults.push(...Array(g).fill({ field: "label", filled: true })); } } catch (e) {}
   const rows = findPilgrimRows();
 
   const pilgrimResults = [];
@@ -292,6 +293,19 @@ async function fillAll({ general, pilgrims }) {
       pilgrimResults.push(await fillPilgrimRow(row, pilgrims[i]));
     } else {
       skippedPilgrims++;
+    }
+  }
+  // Label-based pass: fills any pilgrim fields the name-based pass missed.
+  let smart = null;
+  try { if (window.__ttdSmartFill) smart = await window.__ttdSmartFill(pilgrims); } catch (e) { console.warn(e); }
+  if (smart && smart.rowCount > 0) {
+    const nameBasedFilled = pilgrimResults.reduce((s, r) => s + r.filter((f) => f.filled).length, 0);
+    if (smart.filled >= nameBasedFilled) {
+      return {
+        generalResults,
+        pilgrimResults: smart.results.map((r) => Object.entries(r || {}).map(([field, filled]) => ({ field, filled }))),
+        skippedPilgrims: Math.max(0, pilgrims.length - smart.rowCount),
+      };
     }
   }
   return { generalResults, pilgrimResults, skippedPilgrims };
@@ -431,12 +445,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (scheduled) return;
     scheduled = setTimeout(async () => {
       scheduled = null;
-      const rows = findPilgrimRows();
+      let rows = findPilgrimRows();
+      if (rows.length === 0 && window.__ttdSmartRowCount) rows = new Array(window.__ttdSmartRowCount()).fill(document.body);
       if (rows.length === 0) { lastRowCount = 0; return; }
       const grew = rows.length > lastRowCount;
       lastRowCount = rows.length;
       if (!grew || Date.now() - lastFillAt < 1500) return;
-      if (!rowsHaveEmptyName(rows)) return;
+      if (rows[0] !== document.body && !rowsHaveEmptyName(rows)) return;
       const { auto } = await getSaved();
       if (auto) runFill("auto");
     }, 150);
