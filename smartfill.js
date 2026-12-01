@@ -391,4 +391,24 @@
   window.__ttdSmartAnyRows = () => mapRows().length > 0;
   window.__ttdSmartRowCount = () => mapRows().filter((r) => r.name && isEmpty(r.name)).length;
   window.__ttdDebugFields = () => candidates().map((el) => ({ tag: el.tagName, name: el.name, desc: describe(el).slice(0, 90), field: classify(el, describe(el)) }));
+
+  // Bridge: content.js (extension sandbox) sends requests as DOM events; we run them here in the page,
+  // where the form's own React handlers and stored values are visible.
+  if (!window.__ttdBridge) {
+    window.__ttdBridge = true;
+    document.addEventListener("__ttd_req", async (e) => {
+      let req;
+      try { req = JSON.parse(e.detail); } catch (_) { return; }
+      if (!req || typeof req.id !== "string") return;
+      let res = null;
+      try {
+        if (req.op === "fill") res = await window.__ttdSmartFill((req.args && req.args.pilgrims) || []);
+        else if (req.op === "general") res = await fillGeneralByLabel((req.args && req.args.general) || {});
+        else if (req.op === "anyRows") res = mapRows().length > 0;
+        else if (req.op === "rowCount") res = mapRows().filter((r) => r.name && isEmpty(r.name)).length;
+        else if (req.op === "log") res = window.__ttdLog.slice(-30);
+      } catch (err) { console.warn("TTD autofill", err); }
+      document.dispatchEvent(new CustomEvent("__ttd_res", { detail: JSON.stringify({ id: req.id, res }) }));
+    });
+  }
 })();

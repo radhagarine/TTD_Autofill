@@ -1,5 +1,4 @@
-// BACKUP: paste into Chrome DevTools Console on the TTD pilgrim-details page.
-// Edit PILGRIMS below first. Keep this file private if it contains real ID numbers.
+// BACKUP: paste into Chrome DevTools Console on the TTD pilgrim-details page. Edit PILGRIMS first; keep private if it has real IDs.
 (async () => {
 const PILGRIMS = [
   { name: "FULL NAME", age: "40", gender: "Male", idProofType: "Aadhaar Card", idNumber: "XXXXXXXXXXXX" },
@@ -372,7 +371,7 @@ const GENERAL = { email: "", city: "", state: "", country: "India", pincode: "" 
     }
     return n;
   }
-  window.__ttdSmartGeneral = fillGeneralByLabel;
+  window.__ttdSmartGeneral = fillGeneralByLabel; window.__ttdSmartGeneralDirect = fillGeneralByLabel;
 
   window.__ttdSmartFill = async function (pilgrims) {
     const results = [];
@@ -398,16 +397,29 @@ const GENERAL = { email: "", city: "", state: "", country: "India", pincode: "" 
   window.__ttdSmartAnyRows = () => mapRows().length > 0;
   window.__ttdSmartRowCount = () => mapRows().filter((r) => r.name && isEmpty(r.name)).length;
   window.__ttdDebugFields = () => candidates().map((el) => ({ tag: el.tagName, name: el.name, desc: describe(el).slice(0, 90), field: classify(el, describe(el)) }));
+
+  // Bridge: content.js (extension sandbox) sends requests as DOM events; we run them here in the page,
+  // where the form's own React handlers and stored values are visible.
+  if (!window.__ttdBridge) {
+    window.__ttdBridge = true;
+    document.addEventListener("__ttd_req", async (e) => {
+      let req;
+      try { req = JSON.parse(e.detail); } catch (_) { return; }
+      if (!req || typeof req.id !== "string") return;
+      let res = null;
+      try {
+        if (req.op === "fill") res = await window.__ttdSmartFill((req.args && req.args.pilgrims) || []);
+        else if (req.op === "general") res = await fillGeneralByLabel((req.args && req.args.general) || {});
+        else if (req.op === "anyRows") res = mapRows().length > 0;
+        else if (req.op === "rowCount") res = mapRows().filter((r) => r.name && isEmpty(r.name)).length;
+        else if (req.op === "log") res = window.__ttdLog.slice(-30);
+      } catch (err) { console.warn("TTD autofill", err); }
+      document.dispatchEvent(new CustomEvent("__ttd_res", { detail: JSON.stringify({ id: req.id, res }) }));
+    });
+  }
 })();
 
-// Autofill engine for the TTD darshan booking forms.
-//
-// The form is React-rendered, so values must be set via the native value setter
-// and accompanied by bubbling input/change/blur events for React to register them.
-// Field names vary across pages, so each canonical field maps to a list of name
-// "variants" matched case-insensitively. Pilgrim rows are located by a cascade of
-// selectors with a name-token grouping fallback that survives class-name changes.
-
+function visibleEl(el){ const r=el.getBoundingClientRect(); return el.getClientRects().length>0 && r.width>0 && r.height>0; }
 const PILGRIM_FIELDS = [
   { canonical: "name", variants: ["name", "fname", "fName", "firstName", "pilgrimName", "fullName"] },
   { canonical: "age", variants: ["age", "pilgrimAge", "years"] },
@@ -456,7 +468,7 @@ function nameMatchesPilgrimToken(name) {
 // to the tightest ancestor that contains exactly that group's inputs and no other
 // group's. Domain-agnostic, so it works even when class names differ between portals.
 function groupInputsByContainer() {
-  const allInputs = Array.from(document.querySelectorAll("input")).filter((i) => !window.__ttdVisible || window.__ttdVisible(i));
+  const allInputs = Array.from(document.querySelectorAll("input")).filter((i) => visibleEl(i));
   const matching = allInputs.filter((input) => {
     const name = input.getAttribute("name");
     return name ? nameMatchesPilgrimToken(name) : false;
@@ -568,7 +580,7 @@ function dispatchFieldEvents(el) {
 
 function firstVisible(scope, selector) {
   const all = Array.from(scope.querySelectorAll(selector));
-  const vis = window.__ttdVisible ? all.filter((e) => window.__ttdVisible(e)) : all;
+  const vis = all.filter((e) => visibleEl(e));
   return vis[0] || null;
 }
 
@@ -697,18 +709,16 @@ async function fillAll({ general, pilgrims }) {
   const generalResults = [];
   // 1) Label-based fill (primary). Fills only empty boxes; each field is skipped on error.
   try {
-    if (window.__ttdSmartGeneral) {
-      const g = await window.__ttdSmartGeneral(general);
-      for (let i = 0; i < g; i++) generalResults.push({ field: "label", filled: true });
-    }
+    const g = (await window.__ttdSmartGeneralDirect(general)) || 0;
+    for (let i = 0; i < g; i++) generalResults.push({ field: "label", filled: true });
   } catch (e) { console.warn("TTD general (label) failed", e); }
   let smart = null;
-  try { if (window.__ttdSmartFill) smart = await window.__ttdSmartFill(pilgrims); } catch (e) { console.warn("TTD pilgrims (label) failed", e); }
+  try { smart = await window.__ttdSmartFill(pilgrims); } catch (e) { console.warn("TTD pilgrims (label) failed", e); }
 
   // 2) Name-based fill (original repo logic) only for gaps. It never overwrites a filled box.
   try { generalResults.push(...fillGeneralDetails(general).filter((r) => r.filled)); } catch (e) { console.warn(e); }
   let nameResults = [], skippedPilgrims = 0;
-  const smartFoundRows = !!(smart && (smart.rowCount > 0 || (window.__ttdSmartAnyRows && window.__ttdSmartAnyRows())));
+  const smartFoundRows = !!(smart && (smart.rowCount > 0 || true));
   if (!smartFoundRows) {
     let rows = [];
     try { rows = findPilgrimRows(); } catch (e) { console.warn(e); }
@@ -731,6 +741,5 @@ async function fillAll({ general, pilgrims }) {
 const r = await fillAll({ general: GENERAL, pilgrims: PILGRIMS });
 console.log("TTD fill result:", JSON.stringify(r), "strategies:", JSON.stringify(window.__ttdLog));
 
-// remove helpers from the page so nothing lingers
-["__ttdSmartFill","__ttdSmartGeneral","__ttdSmartAnyRows","__ttdSmartRowCount","__ttdDebugFields","__ttdVisible"].forEach((k) => { try { delete window[k]; } catch (_) {} });
+["__ttdSmartFill","__ttdSmartGeneral","__ttdSmartGeneralDirect","__ttdSmartAnyRows","__ttdSmartRowCount","__ttdDebugFields","__ttdVisible"].forEach((k) => { try { delete window[k]; } catch (_) {} });
 })();

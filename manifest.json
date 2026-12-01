@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TTD Autofill (Tervion)",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Unofficial autofill tool for TTD darshan booking forms. Not affiliated with TTD.",
   "action": {
     "default_title": "TTD Booking Autofill",
@@ -31,7 +31,19 @@
   "content_scripts": [
     {
       "js": [
-        "smartfill.js",
+        "smartfill.js"
+      ],
+      "matches": [
+        "*://tirupatibalaji.ap.gov.in/*",
+        "*://*.tirupatibalaji.ap.gov.in/*",
+        "*://ttdevasthanams.ap.gov.in/*",
+        "*://*.ttdevasthanams.ap.gov.in/*"
+      ],
+      "run_at": "document_idle",
+      "world": "MAIN"
+    },
+    {
+      "js": [
         "content.js"
       ],
       "matches": [

@@ -91,7 +91,8 @@ async function sendToPage(message) {
     }
     if (globalThis.chrome?.scripting) {
       try {
-        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["smartfill.js", "content.js"] });
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["smartfill.js"], world: "MAIN" });
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
         const resp = await chrome.tabs.sendMessage(tab.id, message);
         showResponse(resp);
       } catch (e2) {

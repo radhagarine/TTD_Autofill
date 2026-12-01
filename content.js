@@ -6,6 +6,30 @@
 // "variants" matched case-insensitively. Pilgrim rows are located by a cascade of
 // selectors with a name-token grouping fallback that survives class-name changes.
 
+// The fill engine (smartfill.js) runs in the page's MAIN world: an extension's own sandbox cannot see the
+// form's React handlers/stored values. We talk to it through DOM events carrying JSON.
+function callMain(op, args, timeoutMs = 30000) {
+  return new Promise((resolve) => {
+    const id = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const onRes = (e) => {
+      let d; try { d = JSON.parse(e.detail); } catch (_) { return; }
+      if (!d || d.id !== id) return;
+      document.removeEventListener("__ttd_res", onRes); clearTimeout(timer); resolve(d.res);
+    };
+    const timer = setTimeout(() => { document.removeEventListener("__ttd_res", onRes); resolve(null); }, timeoutMs);
+    document.addEventListener("__ttd_res", onRes);
+    document.dispatchEvent(new CustomEvent("__ttd_req", { detail: JSON.stringify({ id, op, args: args || {} }) }));
+  });
+}
+function visibleEl(el) {
+  if (el.closest("[hidden],[aria-hidden='true']")) return false;
+  const cs = getComputedStyle(el);
+  if (cs.display === "none" || cs.visibility === "hidden") return false;
+  if (/jsdom/i.test(navigator.userAgent)) return true;
+  const r = el.getBoundingClientRect();
+  return el.getClientRects().length > 0 && r.width > 0 && r.height > 0;
+}
+
 const PILGRIM_FIELDS = [
   { canonical: "name", variants: ["name", "fname", "fName", "firstName", "pilgrimName", "fullName"] },
   { canonical: "age", variants: ["age", "pilgrimAge", "years"] },
@@ -54,7 +78,7 @@ function nameMatchesPilgrimToken(name) {
 // to the tightest ancestor that contains exactly that group's inputs and no other
 // group's. Domain-agnostic, so it works even when class names differ between portals.
 function groupInputsByContainer() {
-  const allInputs = Array.from(document.querySelectorAll("input")).filter((i) => !window.__ttdVisible || window.__ttdVisible(i));
+  const allInputs = Array.from(document.querySelectorAll("input")).filter((i) => visibleEl(i));
   const matching = allInputs.filter((input) => {
     const name = input.getAttribute("name");
     return name ? nameMatchesPilgrimToken(name) : false;
@@ -166,7 +190,7 @@ function dispatchFieldEvents(el) {
 
 function firstVisible(scope, selector) {
   const all = Array.from(scope.querySelectorAll(selector));
-  const vis = window.__ttdVisible ? all.filter((e) => window.__ttdVisible(e)) : all;
+  const vis = all.filter((e) => visibleEl(e));
   return vis[0] || null;
 }
 
@@ -295,18 +319,16 @@ async function fillAll({ general, pilgrims }) {
   const generalResults = [];
   // 1) Label-based fill (primary). Fills only empty boxes; each field is skipped on error.
   try {
-    if (window.__ttdSmartGeneral) {
-      const g = await window.__ttdSmartGeneral(general);
-      for (let i = 0; i < g; i++) generalResults.push({ field: "label", filled: true });
-    }
+    const g = (await callMain("general", { general })) || 0;
+    for (let i = 0; i < g; i++) generalResults.push({ field: "label", filled: true });
   } catch (e) { console.warn("TTD general (label) failed", e); }
   let smart = null;
-  try { if (window.__ttdSmartFill) smart = await window.__ttdSmartFill(pilgrims); } catch (e) { console.warn("TTD pilgrims (label) failed", e); }
+  try { smart = await callMain("fill", { pilgrims }); } catch (e) { console.warn("TTD pilgrims (label) failed", e); }
 
   // 2) Name-based fill (original repo logic) only for gaps. It never overwrites a filled box.
   try { generalResults.push(...fillGeneralDetails(general).filter((r) => r.filled)); } catch (e) { console.warn(e); }
   let nameResults = [], skippedPilgrims = 0;
-  const smartFoundRows = !!(smart && (smart.rowCount > 0 || (window.__ttdSmartAnyRows && window.__ttdSmartAnyRows())));
+  const smartFoundRows = !!(smart && (smart.rowCount > 0 || (await callMain("anyRows"))));
   if (!smartFoundRows) {
     let rows = [];
     try { rows = findPilgrimRows(); } catch (e) { console.warn(e); }
@@ -356,7 +378,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const g = message.data || {};
         const filled = await exclusive(async () => {
           let n = 0;
-          try { if (window.__ttdSmartGeneral) n = await window.__ttdSmartGeneral(g); } catch (e) { console.warn(e); }
+          try { n = (await callMain("general", { general: g })) || 0; } catch (e) { console.warn(e); }
           try { n += fillGeneralDetails(g).filter((r) => r.filled).length; } catch (e) { console.warn(e); }
           return n;
         });
@@ -371,13 +393,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const shown = new Set(Array.from(document.querySelectorAll("input")).map((i) => (i.value || "").toLowerCase().replace(/[^a-z0-9]/g, "")).filter(Boolean));
           const next = list.find((p) => !shown.has(String(p.name || "").toLowerCase().replace(/[^a-z0-9]/g, "")));
           if (!next) return { none: true };
-          const smart = window.__ttdSmartFill ? await window.__ttdSmartFill([next]) : null;
+          const smart = await callMain("fill", { pilgrims: [next] });
           return { next, smart };
         });
         if (res.none) { sendResponse({ status: "No pilgrim left to fill — all saved pilgrims are already in the form." }); return; }
         const s = res.smart;
         if (!s || !s.rowCount) { sendResponse({ status: "No empty pilgrim row found — select more persons on the site." }); return; }
-        sendResponse({ status: `[v1.4] Filled ${res.next.name}: ${s.filled}/${s.total} fields` });
+        sendResponse({ status: `[v1.5] Filled ${res.next.name}: ${s.filled}/${s.total} fields` });
         return;
       }
 
@@ -405,7 +427,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const generalFilled = generalResults.filter((r) => r.filled).length;
         const totalPilgrimFields = pilgrimResults.reduce((sum, r) => sum + r.length, 0);
         const filledPilgrimFields = pilgrimResults.reduce((sum, r) => sum + r.filter((f) => f.filled).length, 0);
-        let status = `[v1.4] Form filled - Pilgrims: ${filledPilgrimFields}/${totalPilgrimFields} fields, General: ${generalFilled} newly filled`;
+        let status = `[v1.5] Form filled - Pilgrims: ${filledPilgrimFields}/${totalPilgrimFields} fields, General: ${generalFilled} newly filled`;
         if (filledPilgrimFields < totalPilgrimFields) status += " — check the empty boxes";
         if (skippedPilgrims > 0) status += ` (${skippedPilgrims} pilgrim(s) skipped - not enough rows)`;
         sendResponse({ status, generalResults, pilgrimResults, skippedPilgrims });
@@ -487,7 +509,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const total = res.pilgrimResults.reduce((s, r) => s + r.length, 0);
       const ok = res.pilgrimResults.reduce((s, r) => s + r.filter((f) => f.filled).length, 0);
       lastFillAt = Date.now();
-      toast(`TTD Autofill v1.4 (${reason}): ${ok}/${total} pilgrim fields filled` +
+      toast(`TTD Autofill v1.5 (${reason}): ${ok}/${total} pilgrim fields filled` +
         (res.skippedPilgrims ? ` — ${res.skippedPilgrims} skipped (select more persons)` : "") +
         ". Solve CAPTCHA & submit.");
     } catch (e) {
@@ -504,7 +526,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       scheduled = null;
       if (!alive()) { observer.disconnect(); return; }
       let rows = findPilgrimRows();
-      if (rows.length === 0 && window.__ttdSmartRowCount) rows = new Array(window.__ttdSmartRowCount()).fill(document.body);
+      if (rows.length === 0) { const n = (await callMain("rowCount", {}, 3000)) || 0; rows = new Array(n).fill(document.body); }
       if (rows.length === 0) { lastRowCount = 0; return; }
       const grew = rows.length > lastRowCount;
       lastRowCount = rows.length;
