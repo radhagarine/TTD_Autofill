@@ -1,3 +1,10 @@
 .private/*
 .claude/*
 .playwright-mcp/
+
+# Personal data — never commit
+pilgrims.json
+backup/fill-now.js
+ttd-autofill-backup*.json
+*.tgz
+.DS_Store

@@ -7,11 +7,18 @@
   const SKIP_TYPES = /^(hidden|checkbox|submit|button|password|file|image|reset|search|date)$/i;
   const EXCLUDE = /email|mobile|phone|user ?name|login|password|otp|captcha|city|state|country|pin ?code|zip|address|gothr|father|guardian|nominee|search|last name|surname|middle name|coupon|amount/;
 
+  const NO_LAYOUT = /jsdom/i.test(navigator.userAgent);
   function visible(el) {
     if (el.closest("[hidden],[aria-hidden='true']")) return false;
     const cs = getComputedStyle(el);
-    return cs.display !== "none" && cs.visibility !== "hidden";
+    if (cs.display === "none" || cs.visibility === "hidden") return false;
+    if (NO_LAYOUT) return true;
+    // real browser: hidden if it or any ancestor is display:none / zero-size
+    if (el.getClientRects().length === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
   }
+  window.__ttdVisible = visible;
   function ownText(node) {
     let out = "";
     const walk = (n) => {
@@ -73,6 +80,7 @@
       el.getAttribute("aria-haspopup") === "listbox" || (el.tagName === "INPUT" && el.readOnly);
   }
   function isEmpty(el) {
+    { const rp = reactProps(el); if (rp && el.tagName === "INPUT" && Object.prototype.hasOwnProperty.call(rp, "value") && !String(rp.value ?? "").trim()) return true; }
     if (el.__ttdLabelBox) { const txt = norm(ownText(el)).replace(norm(el.__ttdLabelBox), ""); return !txt || /select|choose/i.test(txt); }
     if (el.tagName === "SELECT") return el.selectedIndex <= 0 || /select|choose|^-+$/i.test(el.options[el.selectedIndex]?.text || "");
     if ("value" in el && el.tagName !== "MAT-SELECT") return !String(el.value || "").trim() || /^(select|choose)/i.test(el.value);
@@ -89,15 +97,98 @@
     return t === v || t.includes(v);
   }
   const fire = (el, types) => types.forEach((t) => el.dispatchEvent(new (t.startsWith("mouse") || t === "click" ? MouseEvent : Event)(t, { bubbles: true, cancelable: true })));
-  function setText(el, value) {
-    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    const ro = el.readOnly, dis = el.disabled;
-    if (ro) el.readOnly = false;
-    el.focus?.();
-    Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
-    fire(el, ["input", "change", "blur"]);
-    if (ro) el.readOnly = true;
+  // ---- React-proof value entry. Tries 3 strategies, stops at the first that sticks. ----
+  function reactProps(el) {
+    if (!el) return null;
+    const k = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+    return k ? el[k] : null;
+  }
+  function fakeEvt(el, type, extra) {
+    return Object.assign({
+      type, target: el, currentTarget: el, isTrusted: true, bubbles: true, defaultPrevented: false, timeStamp: Date.now(),
+      nativeEvent: { isTrusted: true, type, target: el, inputType: "insertText" },
+      preventDefault() {}, stopPropagation() {}, persist() {},
+      isPropagationStopped() { return false; }, isDefaultPrevented() { return false; },
+    }, extra || {});
+  }
+  // "Sticks" = the FORM accepted it, not just the text in the box. React re-renders the input with
+  // props.value = what the form stored, so we check that when available.
+  const same = (a, b) => norm(a) === norm(b); // ignore case/spaces (the site may format numbers with a mask)
+  const sticksNow = (el, v) => {
+    if (!same(el.value, v)) return false;
+    const p = reactProps(el);
+    if (p && Object.prototype.hasOwnProperty.call(p, "value")) return same(p.value ?? "", v);
     return true;
+  };
+  const sticks = sticksNow;
+  async function sticksAfter(el, v) { await W(40); return sticksNow(el, v); }
+  window.__ttdLog = window.__ttdLog || [];
+  const log = (entry) => { window.__ttdLog.push(entry); if (window.__ttdLog.length > 60) window.__ttdLog.splice(0, window.__ttdLog.length - 60); };
+  async function setText(el, value) {
+    value = String(value);
+    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
+    const ro = el.readOnly;
+    if (ro) el.readOnly = false;
+    try {
+      if (window.__ttdTextStrategy === "S2") {
+        el.focus?.(); try { el.select?.(); document.execCommand("selectAll", false); document.execCommand("insertText", false, value); } catch (_) {}
+        if (await sticksAfter(el, value)) return true;
+      }
+      if (window.__ttdTextStrategy === "S3") {
+        const p0 = reactProps(el);
+        if (p0 && (p0.onChange || p0.onInput)) { setter.call(el, value); (p0.onChange || p0.onInput)(fakeEvt(el, "change")); if (await sticksAfter(el, value)) return true; }
+      }
+      // S1: native setter + events (works on most React sites)
+      el.focus?.();
+      setter.call(el, value);
+      fire(el, ["input", "change"]);
+      if (await sticksAfter(el, value)) { log([el.name, "S1"]); return true; }
+      // S2: browser "insertText" command = trusted input event, like real typing
+      if (String(el.value) === value) setter.call(el, ""); // drop text the form didn't store
+      el.focus?.();
+      try { el.select?.(); } catch (_) {}
+      try { document.execCommand("selectAll", false); document.execCommand("insertText", false, value); } catch (_) {}
+      if (await sticksAfter(el, value)) { log([el.name, "S2"]); window.__ttdTextStrategy = "S2"; return true; }
+      // S3: call the form's own React change handler directly
+      const p = reactProps(el);
+      if (p && (p.onChange || p.onInput)) {
+        setter.call(el, value);
+        (p.onChange || p.onInput)(fakeEvt(el, "change"));
+        if (await sticksAfter(el, value)) { log([el.name, "S3"]); window.__ttdTextStrategy = "S3"; return true; }
+      }
+      log([el.name, "FAILED"]);
+      return false;
+    } finally {
+      if (ro) el.readOnly = true;
+      fire(el, ["blur"]);
+      try { reactProps(el)?.onBlur?.(fakeEvt(el, "blur")); } catch (_) {}
+    }
+  }
+  function callReact(el, handler) {
+    for (let n = el, d = 0; n && d < 4; n = n.parentElement, d++) {
+      if (n.closest("a, nav, header, footer, [role='navigation'], [role='menu']") || n.tagName === "BUTTON" || n.type === "submit") return false;
+      const p = reactProps(n);
+      if (p && typeof p[handler] === "function") {
+        // target = the element actually "clicked" (the option), currentTarget = element owning the handler
+        try { p[handler](fakeEvt(el, handler.slice(2).toLowerCase(), { currentTarget: n })); } catch (e) { console.warn(e); }
+        return true;
+      }
+    }
+    return false;
+  }
+  // Click helper: synthetic click first; if nothing reacts, call React onClick/onMouseDown on the element or a close ancestor.
+  function reactClick(el) {
+    for (let n = el, d = 0; n && d < 4; n = n.parentElement, d++) {
+      if (n.closest("a, nav, header, footer, [role='navigation'], [role='menu']")) return false;
+      if (n.tagName === "BUTTON" || n.type === "submit") return false;
+      const p = reactProps(n);
+      if (p && (p.onClick || p.onMouseDown || p.onFocus)) {
+        try { (p.onMouseDown || p.onClick || p.onFocus)(fakeEvt(n, "click")); if (p.onClick && p.onMouseDown) p.onClick(fakeEvt(n, "click")); } catch (e) { console.warn(e); }
+        return true;
+      }
+    }
+    return false;
   }
   async function setDropdown(el, value, field) {
     if (el.tagName === "SELECT") {
@@ -105,38 +196,77 @@
       if (!opt) return false;
       el.value = opt.value; fire(el, ["input", "change", "blur"]); return true;
     }
-    const before = new Set(document.querySelectorAll("*"));
+    const OPTSEL = "[role='option'], mat-option, li, [class*='option' i], [class*='item' i], div, span, p";
+    const isLinky = (o) => !!o.closest("a, nav, header, footer, [role='navigation'], [role='menu'], [role='menubar']");
+    const textOk = (o) => o !== el && !o.contains(el) && o.children.length < 3 &&
+      (o.textContent || "").trim().length < 40 && optionMatches(o.textContent, value, field) &&
+      !/^(INPUT|LABEL|A|BUTTON)$/.test(o.tagName) && !isLinky(o) && !o.closest("button, form [type='submit']");
+    // remember what was already visible, so we only click options revealed by opening this dropdown
+    const visibleBefore = new Set(Array.from(document.querySelectorAll(OPTSEL)).filter((o) => textOk(o) && visible(o)));
     let target = el;
     if (el.__ttdLabelBox) {
       target = el.querySelector("[role='combobox'], [role='button'], [aria-haspopup], [class*='select' i], [class*='dropdown' i], [tabindex]") ||
         el.querySelector("svg")?.parentElement || el;
     }
-    fire(target, ["focus", "mousedown", "mouseup", "click"]); target.focus?.();
-    let opts = [];
-    for (let tries = 0; tries < 6 && !opts.length; tries++) {
-      await W(100);
-      opts = Array.from(document.querySelectorAll("[role='option'], mat-option, li, [class*='option' i], [class*='item' i], div, span, p"))
-        .filter((o) => o !== el && !o.contains(el) && visible(o) && o.children.length < 3 &&
-          (o.textContent || "").trim().length < 40 && optionMatches(o.textContent, value, field) &&
-          !(el.__ttdLabelBox && el.contains(o)) && !/^(INPUT|LABEL)$/.test(o.tagName));
-      // prefer exact text, then newly-appeared nodes, then innermost
-      const ex = opts.filter((o) => norm(o.textContent) === norm(value) || (field === "idProofType" && optionMatches(o.textContent, value, field)));
-      if (ex.length) opts = ex;
-      const fresh = opts.filter((o) => !before.has(o));
-      if (fresh.length) opts = fresh;
-      opts = opts.filter((o) => !opts.some((x) => x !== o && o.contains(x)));
+    if (target.closest("a, button, nav, header, footer, [role='navigation'], [role='menu']")) return false;
+    // The field's own box: closest ancestor holding this control but no other form control. Options inside it
+    // belong to THIS dropdown (the TTD list stays open between attempts), so they are always allowed.
+    let fieldBox = null;
+    for (let a = el.parentElement, d = 0; a && d < 5; a = a.parentElement, d++) {
+      const ctrls = Array.from(a.querySelectorAll("input, select, textarea")).filter((c) => c !== el && c.type !== "hidden");
+      if (ctrls.length) break;
+      fieldBox = a;
     }
-    // prefer an option near this control
-    const near = opts.find((o) => el.parentElement?.parentElement?.contains(o)) || opts[opts.length - 1];
-    if (!near) { fire(document.body, ["mousedown", "click"]); return false; }
+    const inOwnBox = (x) => !!(fieldBox && fieldBox.contains(x) && !x.contains(el));
+    const findOpts = () => {
+      let o = Array.from(document.querySelectorAll(OPTSEL)).filter((x) => textOk(x) && visible(x) && (inOwnBox(x) || !visibleBefore.has(x)) && !(el.__ttdLabelBox && el.contains(x)));
+      const ex = o.filter((x) => norm(x.textContent) === norm(value) || (field === "idProofType" && optionMatches(x.textContent, value, field)));
+      if (ex.length) o = ex;
+      return o.filter((x) => !o.some((y) => y !== x && x.contains(y)));
+    };
+    // Openers tried in turn until the option list appears. Works even when the page lacks focus (popup open).
+    const openers = [
+      () => { fire(target, ["focus", "mousedown", "mouseup", "click"]); target.focus?.(); return true; },
+      () => callReact(target, "onFocus"),
+      () => callReact(target, "onMouseDown"),
+      () => callReact(target, "onClick"),
+      () => callReact(target, "onKeyDown") && false,
+    ];
+    let opts = findOpts(); // list may already be open (stays open on TTD) -> don't click it closed
+    const order = window.__ttdOpener != null ? [window.__ttdOpener, ...openers.keys()] : [...openers.keys()];
+    for (const k of order) {
+      if (opts.length) break;
+      if (k === 4) continue;
+      if (!openers[k]()) continue;
+      for (let tries = 0; tries < 3 && !opts.length; tries++) { await W(80); opts = findOpts(); }
+      if (opts.length) { window.__ttdOpener = k; break; }
+    }
+    // prefer an option inside this field's own dropdown, then one near the control
+    const own = opts.filter(inOwnBox);
+    const near = own[0] || opts.find((o) => el.parentElement?.parentElement?.contains(o)) || opts[opts.length - 1];
+    if (!near) { target.blur?.(); return false; }
+    const beforeVal = "value" in el ? el.value : ownText(el);
     fire(near, ["mousedown", "mouseup", "click"]);
     await W(80);
-    return true;
+    const changed = () => ("value" in el && el.tagName !== "MAT-SELECT" ? el.value : ownText(el)) !== beforeVal;
+    for (const h of ["onClick", "onMouseDown", "onMouseUp"]) {
+      if (changed() || !document.contains(near)) break;
+      if (callReact(near, h)) await W(80);
+    }
+    const live = document.contains(el) ? el : (el.name && document.querySelector(`input[name="${CSS.escape(el.name)}"][id="${CSS.escape(el.id || "")}"]`)) || el;
+    const rpNow = reactProps(live);
+    const curNow = rpNow && Object.prototype.hasOwnProperty.call(rpNow, "value") ? String(rpNow.value ?? "") : ("value" in live && live.tagName !== "MAT-SELECT" ? live.value : ownText(live));
+    const ok = optionMatches(curNow, value, field); // success only if the form now holds the RIGHT option
+    if (!ok && Array.from(document.querySelectorAll(OPTSEL)).some((x) => inOwnBox(x) && visible(x) && /^(li)$/i.test(x.tagName))) {
+      callReact(target, "onClick"); // don't leave our own list hanging open over the form
+    }
+    log([el.name || "dropdown", ok ? "picked" : "PICK-FAILED"]);
+    return ok;
   }
   function setRadio(radios, value) {
     const r = radios.find((x) => optionMatches(x.value, value, "gender") || optionMatches(describe(x).split("|")[0], value, "gender") ||
       (x.labels && Array.from(x.labels).some((l) => optionMatches(l.textContent, value, "gender"))));
-    if (!r) return false;
+    if (!r || r.closest("a, nav, header, footer")) return false;
     r.click(); fire(r, ["change"]); return true;
   }
 
@@ -165,15 +295,24 @@
         while (box && d < 3 && !box.querySelector("svg, img, [class*='arrow' i], [class*='chevron' i], [class*='icon' i], [class*='select' i], [class*='dropdown' i]")) { box = box.parentElement; d++; }
         box = box || n.parentElement; box.__ttdLabelBox = (n.textContent || "").trim(); return box;
       }).filter((b, i, a) => a.indexOf(b) === i);
-      missing.forEach((r, i) => { if (boxes[i]) r[field] = boxes[i]; });
+      const after = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+      missing.forEach((r) => {
+        const next = rows[rows.indexOf(r) + 1];
+        const box = boxes.find((b) => after(r.name, b) && (!next || after(b, next.name)) &&
+          !b.closest("a, nav, header, footer") && !b.querySelector("a, button[type='submit'], input[type='submit']") && !b.contains(r.name));
+        if (box) r[field] = box;
+      });
     }
     return rows;
   }
 
-  async function fillPass(pilgrims, results) {
+  // slots[i] = index of the form row that pilgrim i goes into (decided once, from rows whose Name was empty)
+  async function fillPass(pilgrims, results, slots) {
     const rows = mapRows();
-    for (let i = 0; i < Math.min(rows.length, pilgrims.length); i++) {
-      const row = rows[i], p = pilgrims[i];
+    for (let i = 0; i < Math.min(slots.length, pilgrims.length); i++) {
+      if (slots[i] < 0) continue;
+      const row = rows[slots[i]], p = pilgrims[i];
+      if (!row) continue;
       results[i] = results[i] || {};
       for (const f of ["name", "age", "gender", "idProofType", "idNumber"]) {
         if (results[i][f]) continue;
@@ -184,9 +323,25 @@
           else {
             const el = row[f];
             if (!el || el.disabled) continue;
-            if (!isEmpty(el)) { ok = true; }
-            else if (f === "gender" || f === "idProofType") { ok = await setDropdown(el, v, f); if (!ok && !isDropdown(el)) ok = setText(el, v); }
-            else ok = isDropdown(el) ? await setDropdown(el, v, f) : setText(el, v);
+            const rp = reactProps(el);
+            const storedEmpty = rp && Object.prototype.hasOwnProperty.call(rp, "value") && !String(rp.value ?? "").trim();
+            const cur = String((rp && Object.prototype.hasOwnProperty.call(rp, "value") ? rp.value : el.value) ?? "").trim();
+            // This row belongs to pilgrim p: a value is OK only if it matches p's data; stale/other values get corrected.
+            const matches = (f === "gender") ? norm(cur) === norm(/^f/i.test(v) ? "Female" : /^m/i.test(v) ? "Male" : v)
+              : (f === "idProofType") ? optionMatches(cur, v, f)
+              : norm(cur) === norm(v);
+            if (!isEmpty(el) && !storedEmpty && matches) { ok = true; }
+            else if (f === "gender" || f === "idProofType") {
+              ok = await setDropdown(el, v, f);
+              if (!ok) { await W(150); ok = await setDropdown(el, v, f); } // immediate retry (first open sometimes misses)
+              // Fallback: set the value through the box's own change handler (same path as typing), keep only if it sticks.
+              if (!ok && el.tagName === "INPUT") {
+                const label = f === "gender" ? (/^f/i.test(v) ? "Female" : /^m/i.test(v) ? "Male" : v) : v;
+                ok = await setText(el, label);
+                if (ok) log([el.name, "direct-set"]);
+              }
+            }
+            else ok = isDropdown(el) ? await setDropdown(el, v, f) : await setText(el, v);
           }
         } catch (e) { console.warn("TTD smartfill", f, e); }
         results[i][f] = ok;
@@ -204,8 +359,9 @@
       if (el.type === "radio") continue;
       const d = describe(el);
       const hit = map.find(([k, re]) => re.test(d) && general[k]);
-      if (!hit || !isEmpty(el) || el.disabled) continue;
-      try { if (isDropdown(el) ? await setDropdown(el, general[hit[0]], hit[0]) : setText(el, general[hit[0]])) n++; } catch (e) {}
+      if (!hit || !isEmpty(el) || el.disabled || el.readOnly && !isDropdown(el)) continue;
+      if (/user|login|search|otp|captcha|password/.test(d)) continue;
+      try { if (isDropdown(el) ? await setDropdown(el, general[hit[0]], hit[0]) : await setText(el, general[hit[0]])) n++; } catch (e) {}
     }
     return n;
   }
@@ -213,13 +369,26 @@
 
   window.__ttdSmartFill = async function (pilgrims) {
     const results = [];
-    const rowCount = await fillPass(pilgrims, results);
-    await W(400);
-    await fillPass(pilgrims, results); // second pass for fields that appeared/unlocked late
+    const allRows = mapRows();
+    // Pilgrim -> row: a row already showing this pilgrim's name gets its missing boxes completed;
+    // otherwise the next row whose Name is blank. Rows with someone else's name are never touched.
+    const used = new Set();
+    const slots = pilgrims.map((p) => {
+      let idx = allRows.findIndex((r, i) => !used.has(i) && r.name && !isEmpty(r.name) && norm(r.name.value) === norm(p.name));
+      if (idx < 0) idx = allRows.findIndex((r, i) => !used.has(i) && r.name && isEmpty(r.name));
+      if (idx >= 0) used.add(idx);
+      return idx;
+    });
+    const placed = slots.filter((x) => x >= 0).length;
+    await fillPass(pilgrims, results, slots);
+    const rowCount = placed;
+    const missing = () => pilgrims.some((p, i) => slots[i] >= 0 && ["name","age","gender","idProofType","idNumber"].some((f) => p[f] && !(results[i] || {})[f]));
+    if (missing()) { await W(300); await fillPass(pilgrims, results, slots); } // retry only fields that appeared/unlocked late
     const filled = results.reduce((s, r) => s + Object.values(r || {}).filter(Boolean).length, 0);
-    const total = pilgrims.slice(0, rowCount).reduce((s, p) => s + ["name","age","gender","idProofType","idNumber"].filter((f) => p[f]).length, 0);
-    return { rowCount, filled, total, results };
+    const total = pilgrims.reduce((s, p, i) => s + (slots[i] >= 0 ? ["name","age","gender","idProofType","idNumber"].filter((f) => p[f]).length : 0), 0);
+    return { rowCount, emptyRows: placed, filled, total, results: results.map((r) => r || {}) };
   };
+  window.__ttdSmartAnyRows = () => mapRows().length > 0;
   window.__ttdSmartRowCount = () => mapRows().filter((r) => r.name && isEmpty(r.name)).length;
   window.__ttdDebugFields = () => candidates().map((el) => ({ tag: el.tagName, name: el.name, desc: describe(el).slice(0, 90), field: classify(el, describe(el)) }));
 })();

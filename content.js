@@ -54,7 +54,7 @@ function nameMatchesPilgrimToken(name) {
 // to the tightest ancestor that contains exactly that group's inputs and no other
 // group's. Domain-agnostic, so it works even when class names differ between portals.
 function groupInputsByContainer() {
-  const allInputs = Array.from(document.querySelectorAll("input"));
+  const allInputs = Array.from(document.querySelectorAll("input")).filter((i) => !window.__ttdVisible || window.__ttdVisible(i));
   const matching = allInputs.filter((input) => {
     const name = input.getAttribute("name");
     return name ? nameMatchesPilgrimToken(name) : false;
@@ -164,9 +164,18 @@ function dispatchFieldEvents(el) {
   el.dispatchEvent(new Event("blur", { bubbles: true }));
 }
 
+function firstVisible(scope, selector) {
+  const all = Array.from(scope.querySelectorAll(selector));
+  const vis = window.__ttdVisible ? all.filter((e) => window.__ttdVisible(e)) : all;
+  return vis[0] || null;
+}
+
 function fillInputBySelector(scope, selector, value, allowDisabled = false) {
-  const input = scope.querySelector(selector);
+  const input = firstVisible(scope, selector);
   if (!input || value == null) return false;
+  if (String(input.value || "").trim()) return false; // never overwrite
+  if (/^(password|search|submit|button|checkbox|radio|hidden|file)$/i.test(input.type)) return false;
+  if (/user|login|search|otp|captcha|mobile|phone/i.test((input.name || "") + " " + (input.id || ""))) return false;
   const wasDisabled = input.disabled;
   const wasReadOnly = input.readOnly;
   if (allowDisabled && wasDisabled) input.disabled = false;
@@ -175,7 +184,7 @@ function fillInputBySelector(scope, selector, value, allowDisabled = false) {
   dispatchFieldEvents(input);
   if (wasReadOnly) input.readOnly = true;
   if (allowDisabled && wasDisabled) input.disabled = true;
-  return true;
+  return String(input.value) === String(value); // only count it if the site kept the value
 }
 
 function fillTextField(scope, canonical, value, fieldList, allowDisabled = false) {
@@ -192,7 +201,7 @@ function fillTextField(scope, canonical, value, fieldList, allowDisabled = false
 }
 
 function fillNativeSelect(scope, selector, value) {
-  const select = scope.querySelector(selector);
+  const select = firstVisible(scope, selector);
   if (!select || value == null) return false;
   const target = value.toLowerCase().trim();
   const option = Array.from(select.options).find(
@@ -205,15 +214,16 @@ function fillNativeSelect(scope, selector, value) {
 }
 
 async function fillCustomDropdown(scope, selector, value) {
-  const input = scope.querySelector(selector);
+  const input = firstVisible(scope, selector);
   if (!input || value == null) return false;
+  if (input.closest("a, button, nav, header, footer")) return false;
   input.click();
   await wait(DROPDOWN_OPEN_WAIT_MS);
-  const dropdown = input.parentElement?.querySelector(".dropdown_scroll") || document.querySelector(".dropdown_scroll");
+  const dropdown = input.parentElement?.querySelector(".dropdown_scroll");
   if (!dropdown) return false;
   const target = value.toLowerCase().trim();
   const option = Array.from(dropdown.querySelectorAll("li")).find(
-    (li) => li.textContent?.trim().toLowerCase() === target
+    (li) => li.textContent?.trim().toLowerCase() === target && !li.querySelector("a, button") && !li.closest("a")
   );
   if (!option) return false;
   option.click();
@@ -249,11 +259,12 @@ function fillGeneralDetails(general) {
 
 async function fillPilgrimRow(row, pilgrim) {
   const results = [];
-  results.push(fillTextField(row, "name", pilgrim.name, PILGRIM_FIELDS));
-  results.push(fillTextField(row, "age", pilgrim.age, PILGRIM_FIELDS));
-  results.push(await fillDropdownField(row, "gender", pilgrim.gender, PILGRIM_FIELDS));
-  results.push(await fillDropdownField(row, "idProofType", pilgrim.idProofType, PILGRIM_FIELDS));
-  results.push(fillTextField(row, "idNumber", pilgrim.idNumber, PILGRIM_FIELDS, true));
+  const safe = async (field, fn) => { try { results.push(await fn()); } catch (e) { results.push({ field, filled: false, reason: String(e) }); } };
+  await safe("name", () => fillTextField(row, "name", pilgrim.name, PILGRIM_FIELDS));
+  await safe("age", () => fillTextField(row, "age", pilgrim.age, PILGRIM_FIELDS));
+  await safe("gender", () => fillDropdownField(row, "gender", pilgrim.gender, PILGRIM_FIELDS));
+  await safe("idProofType", () => fillDropdownField(row, "idProofType", pilgrim.idProofType, PILGRIM_FIELDS));
+  await safe("idNumber", () => fillTextField(row, "idNumber", pilgrim.idNumber, PILGRIM_FIELDS));
   return results;
 }
 
@@ -280,56 +291,93 @@ async function fillSinglePilgrim(pilgrim) {
 }
 
 async function fillAll({ general, pilgrims }) {
-  detectFormType();
-  const generalResults = fillGeneralDetails(general);
-  try { if (window.__ttdSmartGeneral) { const g = await window.__ttdSmartGeneral(general); if (g) generalResults.push(...Array(g).fill({ field: "label", filled: true })); } } catch (e) {}
-  const rows = findPilgrimRows();
-
-  const pilgrimResults = [];
-  let skippedPilgrims = 0;
-  for (let i = 0; i < pilgrims.length; i++) {
-    const row = rows[i];
-    if (row) {
-      pilgrimResults.push(await fillPilgrimRow(row, pilgrims[i]));
-    } else {
-      skippedPilgrims++;
+  general = general || {}; pilgrims = pilgrims || [];
+  const generalResults = [];
+  // 1) Label-based fill (primary). Fills only empty boxes; each field is skipped on error.
+  try {
+    if (window.__ttdSmartGeneral) {
+      const g = await window.__ttdSmartGeneral(general);
+      for (let i = 0; i < g; i++) generalResults.push({ field: "label", filled: true });
     }
-  }
-  // Label-based pass: fills any pilgrim fields the name-based pass missed.
+  } catch (e) { console.warn("TTD general (label) failed", e); }
   let smart = null;
-  try { if (window.__ttdSmartFill) smart = await window.__ttdSmartFill(pilgrims); } catch (e) { console.warn(e); }
-  if (smart && smart.rowCount > 0) {
-    const nameBasedFilled = pilgrimResults.reduce((s, r) => s + r.filter((f) => f.filled).length, 0);
-    if (smart.filled >= nameBasedFilled) {
-      return {
-        generalResults,
-        pilgrimResults: smart.results.map((r) => Object.entries(r || {}).map(([field, filled]) => ({ field, filled }))),
-        skippedPilgrims: Math.max(0, pilgrims.length - smart.rowCount),
-      };
+  try { if (window.__ttdSmartFill) smart = await window.__ttdSmartFill(pilgrims); } catch (e) { console.warn("TTD pilgrims (label) failed", e); }
+
+  // 2) Name-based fill (original repo logic) only for gaps. It never overwrites a filled box.
+  try { generalResults.push(...fillGeneralDetails(general).filter((r) => r.filled)); } catch (e) { console.warn(e); }
+  let nameResults = [], skippedPilgrims = 0;
+  const smartFoundRows = !!(smart && (smart.rowCount > 0 || (window.__ttdSmartAnyRows && window.__ttdSmartAnyRows())));
+  if (!smartFoundRows) {
+    let rows = [];
+    try { rows = findPilgrimRows(); } catch (e) { console.warn(e); }
+    for (let i = 0; i < pilgrims.length; i++) {
+      if (!rows[i]) { skippedPilgrims++; continue; }
+      try { nameResults.push(await fillPilgrimRow(rows[i], pilgrims[i])); }
+      catch (e) { console.warn("TTD row", i, e); nameResults.push([]); }
     }
   }
-  return { generalResults, pilgrimResults, skippedPilgrims };
+  if (smartFoundRows) {
+    return {
+      generalResults,
+      pilgrimResults: smart.results.map((r) => Object.entries(r || {}).map(([field, filled]) => ({ field, filled }))),
+      skippedPilgrims: Math.max(0, pilgrims.length - (smart.emptyRows || 0)),
+    };
+  }
+  return { generalResults, pilgrimResults: nameResults, skippedPilgrims };
 }
 
+// One fill at a time (popup buttons, auto-fill and Alt+Shift+F share this lock): two fills clicking the same
+// dropdowns would close each other's lists.
+let __ttdQueue = Promise.resolve();
+function exclusive(fn) {
+  const run = __ttdQueue.then(fn, fn);
+  __ttdQueue = run.catch(() => {});
+  return run;
+}
+const GENERAL_KEYS = ["email", "city", "state", "country", "pincode", "gothram"];
+const generalWanted = (g) => GENERAL_KEYS.filter((k) => g && String(g[k] || "").trim()).length;
 
-// Reads pilgrims.json (edit that file to add/remove pilgrims). Falls back to popup data if empty/invalid.
+// pilgrims.json is read by the background worker (never exposed to the page). Used only when the popup has no pilgrims.
 async function loadFileData() {
   try {
-    const r = await fetch(chrome.runtime.getURL("pilgrims.json") + "?t=" + Date.now(), { cache: "no-store" });
-    const j = await r.json();
-    const pilgrims = (j.pilgrims || []).filter((p) => p && p.name && !/^FULL NAME/i.test(p.name));
-    if (pilgrims.length) return { pilgrims, general: j.general || {} };
-  } catch (e) { console.warn("TTD Autofill: pilgrims.json not usable", e); }
-  return null;
+    if (!chrome.runtime || !chrome.runtime.id) return null;
+    return (await chrome.runtime.sendMessage({ type: "ttd_get_file_data" })) || null;
+  } catch (_) { return null; }
 }
 
+const ON_TTD = /(^|\.)(ttdevasthanams|tirupatibalaji)\.ap\.gov\.in$/i.test(location.hostname);
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!ON_TTD || sender.id !== chrome.runtime.id || sender.tab) return false; // popup only, TTD only
+  if (!message || typeof message.action !== "string") return false;
   (async () => {
     try {
       if (message.action === "fill_general") {
-        const results = fillGeneralDetails(message.data);
-        const filled = results.filter((r) => r.filled).length;
-        sendResponse({ status: `General details filled: ${filled}/${results.length} fields`, results });
+        const g = message.data || {};
+        const filled = await exclusive(async () => {
+          let n = 0;
+          try { if (window.__ttdSmartGeneral) n = await window.__ttdSmartGeneral(g); } catch (e) { console.warn(e); }
+          try { n += fillGeneralDetails(g).filter((r) => r.filled).length; } catch (e) { console.warn(e); }
+          return n;
+        });
+        sendResponse({ status: `General details: ${filled} box(es) filled (${generalWanted(g)} saved; boxes already filled are left as is)` });
+        return;
+      }
+
+      if (message.action === "fill_single_pilgrim" && message.data && Array.isArray(message.data.pilgrims)) {
+        const list = message.data.pilgrims;
+        const res = await exclusive(async () => {
+          // next pilgrim whose name isn't already stored in a row
+          const shown = new Set(Array.from(document.querySelectorAll("input")).map((i) => (i.value || "").toLowerCase().replace(/[^a-z0-9]/g, "")).filter(Boolean));
+          const next = list.find((p) => !shown.has(String(p.name || "").toLowerCase().replace(/[^a-z0-9]/g, "")));
+          if (!next) return { none: true };
+          const smart = window.__ttdSmartFill ? await window.__ttdSmartFill([next]) : null;
+          return { next, smart };
+        });
+        if (res.none) { sendResponse({ status: "No pilgrim left to fill — all saved pilgrims are already in the form." }); return; }
+        const s = res.smart;
+        if (!s || !s.rowCount) { sendResponse({ status: "No empty pilgrim row found — select more persons on the site." }); return; }
+        sendResponse({ status: `[v1.4] Filled ${res.next.name}: ${s.filled}/${s.total} fields` });
         return;
       }
 
@@ -348,13 +396,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       if (message.action === "fill_all") {
-        const fileData = await loadFileData();
-        if (fileData) message.data = fileData;
-        const { generalResults, pilgrimResults, skippedPilgrims } = await fillAll(message.data);
+        // Popup data wins; pilgrims.json is used only when the popup has no pilgrims.
+        if (!message.data || !(message.data.pilgrims || []).length) {
+          const fileData = await loadFileData();
+          if (fileData) message.data = fileData;
+        }
+        const { generalResults, pilgrimResults, skippedPilgrims } = await exclusive(() => fillAll(message.data));
         const generalFilled = generalResults.filter((r) => r.filled).length;
         const totalPilgrimFields = pilgrimResults.reduce((sum, r) => sum + r.length, 0);
         const filledPilgrimFields = pilgrimResults.reduce((sum, r) => sum + r.filter((f) => f.filled).length, 0);
-        let status = `Form filled - General: ${generalFilled}/${generalResults.length}, Pilgrims: ${filledPilgrimFields}/${totalPilgrimFields} fields`;
+        let status = `[v1.4] Form filled - Pilgrims: ${filledPilgrimFields}/${totalPilgrimFields} fields, General: ${generalFilled} newly filled`;
+        if (filledPilgrimFields < totalPilgrimFields) status += " — check the empty boxes";
         if (skippedPilgrims > 0) status += ` (${skippedPilgrims} pilgrim(s) skipped - not enough rows)`;
         sendResponse({ status, generalResults, pilgrimResults, skippedPilgrims });
         return;
@@ -381,6 +433,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 // ---- Added: instant auto-fill when the pilgrim form appears + Alt+Shift+F shortcut ----
 (function autoFillWatcher() {
+  if (!ON_TTD) return; // never auto-fill anywhere else
   let lastRowCount = 0;
   let filling = false;
   let lastFillAt = 0;
@@ -400,13 +453,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     } catch (_) {}
   }
 
+  const alive = () => { try { return !!(chrome.runtime && chrome.runtime.id && chrome.storage && chrome.storage.local); } catch (_) { return false; } };
   function getSaved() {
+    if (!alive()) { try { observer.disconnect(); } catch (_) {} return Promise.resolve({ pilgrims: [], general: {}, auto: false, dead: true }); }
     return new Promise((resolve) =>
       chrome.storage.local.get(["ttdPilgrims", "ttdGeneral", "ttdAutoFill"], async (r) => {
         const auto = r.ttdAutoFill !== false;
-        const fileData = await loadFileData();
+        if ((r.ttdPilgrims || []).length) return resolve({ pilgrims: r.ttdPilgrims, general: r.ttdGeneral || {}, auto });
+        const fileData = await loadFileData(); // fallback only when the popup has no pilgrims
         if (fileData) return resolve({ ...fileData, auto });
-        resolve({ pilgrims: r.ttdPilgrims || [], general: r.ttdGeneral || {}, auto });
+        resolve({ pilgrims: [], general: r.ttdGeneral || {}, auto });
       })
     );
   }
@@ -425,12 +481,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     filling = true;
     try {
       const data = await getSaved();
+      if (data.dead) { toast("TTD Autofill was updated — refresh this page (Cmd+R) to use it."); return; }
       if (!data.pilgrims.length) { toast("TTD Autofill: no pilgrims saved"); return; }
-      const res = await fillAll(data);
+      const res = await exclusive(() => fillAll(data));
       const total = res.pilgrimResults.reduce((s, r) => s + r.length, 0);
       const ok = res.pilgrimResults.reduce((s, r) => s + r.filter((f) => f.filled).length, 0);
       lastFillAt = Date.now();
-      toast(`TTD Autofill (${reason}): ${ok}/${total} pilgrim fields filled` +
+      toast(`TTD Autofill v1.4 (${reason}): ${ok}/${total} pilgrim fields filled` +
         (res.skippedPilgrims ? ` — ${res.skippedPilgrims} skipped (select more persons)` : "") +
         ". Solve CAPTCHA & submit.");
     } catch (e) {
@@ -445,6 +502,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (scheduled) return;
     scheduled = setTimeout(async () => {
       scheduled = null;
+      if (!alive()) { observer.disconnect(); return; }
       let rows = findPilgrimRows();
       if (rows.length === 0 && window.__ttdSmartRowCount) rows = new Array(window.__ttdSmartRowCount()).fill(document.body);
       if (rows.length === 0) { lastRowCount = 0; return; }

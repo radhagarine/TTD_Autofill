@@ -2,7 +2,7 @@ const MAX_PILGRIMS = 10;
 const BACKUP_APP_ID = "ttd-booking-autofill";
 const BACKUP_SCHEMA_VERSION = 1;
 const STORAGE_KEYS = { pilgrims: "ttdPilgrims", general: "ttdGeneral" };
-const GENDERS = ["Male", "Female"];
+const GENDERS = ["Male", "Female", "Transgender"];
 const ID_PROOFS = ["Aadhaar Card", "Passport"];
 const DISCLAIMER =
   "This is an independent third-party tool. Not affiliated with, endorsed by, or connected to Tirumala Tirupati Devasthanams (TTD).";
@@ -25,7 +25,6 @@ function el(tag, props = {}, children = []) {
   for (const [key, value] of Object.entries(props)) {
     if (key === "class") node.className = value;
     else if (key === "text") node.textContent = value;
-    else if (key === "html") node.innerHTML = value;
     else if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2), value);
     else if (value !== null && value !== undefined) node.setAttribute(key, value);
   }
@@ -64,7 +63,7 @@ function setStatus(text, kind = "") {
   node.textContent = text;
   node.className = "status" + (kind ? " " + kind : "");
   if (statusTimer) clearTimeout(statusTimer);
-  if (text) statusTimer = setTimeout(() => setStatus(""), 8000);
+  if (text) statusTimer = setTimeout(() => setStatus(""), 30000);
 }
 
 // --- Messaging to content script -----------------------------------------
@@ -72,6 +71,13 @@ async function sendToPage(message) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id) {
     setStatus("No active tab found.", "err");
+    return;
+  }
+  // Never send pilgrim data to anything but the TTD site. (tab.url is only visible for TTD tabs.)
+  let host = "";
+  try { host = new URL(tab.url || "").hostname; } catch (_) {}
+  if (!/(^|\.)(ttdevasthanams|tirupatibalaji)\.ap\.gov\.in$/i.test(host)) {
+    setStatus("This tab is not the TTD booking site — nothing was sent.", "err");
     return;
   }
   try {
@@ -85,7 +91,7 @@ async function sendToPage(message) {
     }
     if (globalThis.chrome?.scripting) {
       try {
-        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["smartfill.js", "content.js"] });
         const resp = await chrome.tabs.sendMessage(tab.id, message);
         showResponse(resp);
       } catch (e2) {
@@ -149,6 +155,22 @@ function savePilgrim() {
     render();
     return;
   }
+  const ageNum = Number(String(d.age).trim());
+  if (!Number.isInteger(ageNum) || ageNum < 1 || ageNum > 120) {
+    state.formError = "Age must be a whole number between 1 and 120.";
+    render();
+    return;
+  }
+  if (!/^[A-Za-z][A-Za-z .]*$/.test(d.name.trim())) {
+    state.formError = "Name can contain only letters, spaces and dots (TTD rejects digits/symbols).";
+    render();
+    return;
+  }
+  if (d.idProofType === "Aadhaar Card" && /^\d{12}$/.test(d.idNumber.trim()) && !verhoeffOk(d.idNumber.trim())) {
+    state.formError = "This Aadhaar number looks invalid (checksum fails) — TTD will reject it. Please re-check.";
+    render();
+    return;
+  }
   if (d.idProofType === "Aadhaar Card" && !/^\d{12}$/.test(d.idNumber.trim())) {
     state.formError = "Aadhaar number must be exactly 12 digits.";
     render();
@@ -183,6 +205,16 @@ function backupTimestamp() {
   )}-${pad(d.getSeconds())}`;
 }
 
+// Aadhaar numbers carry a Verhoeff check digit; TTD validates it.
+function verhoeffOk(num) {
+  const d = [[0,1,2,3,4,5,6,7,8,9],[1,2,3,4,0,6,7,8,9,5],[2,3,4,0,1,7,8,9,5,6],[3,4,0,1,2,8,9,5,6,7],[4,0,1,2,3,9,5,6,7,8],[5,9,8,7,6,0,4,3,2,1],[6,5,9,8,7,1,0,4,3,2],[7,6,5,9,8,2,1,0,4,3],[8,7,6,5,9,3,2,1,0,4],[9,8,7,6,5,4,3,2,1,0]];
+  const pm = [[0,1,2,3,4,5,6,7,8,9],[1,5,7,6,2,8,3,0,9,4],[5,8,0,3,7,9,6,1,4,2],[8,9,1,6,0,4,3,5,2,7],[9,4,5,3,1,2,6,8,7,0],[4,2,8,6,5,7,3,9,0,1],[2,7,9,3,8,0,6,4,1,5],[7,0,4,6,9,1,3,2,5,8]];
+  let c = 0;
+  const digits = num.split("").reverse().map(Number);
+  for (let i = 0; i < digits.length; i++) c = d[c][pm[i % 8][digits[i]]];
+  return c === 0;
+}
+
 function exportData() {
   const payload = {
     app: BACKUP_APP_ID,
@@ -198,7 +230,7 @@ function exportData() {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
-  setStatus("Backup downloaded.", "ok");
+  setStatus("Backup downloaded. It contains ID numbers — keep it private and don't upload/commit it.", "ok");
 }
 
 function importData(file) {
@@ -402,7 +434,7 @@ function renderFooter() {
       }),
       el("button", {
         class: "btn btn-ghost btn-sm",
-        onclick: () => sendToPage({ action: "fill_single_pilgrim", data: state.pilgrims[0] }),
+        onclick: () => sendToPage({ action: "fill_single_pilgrim", data: { pilgrims: state.pilgrims } }),
         disabled: state.pilgrims.length === 0 ? "disabled" : null,
         text: "Fill One",
       }),
